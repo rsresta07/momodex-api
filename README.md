@@ -8,13 +8,14 @@ High-performance RESTful backend API built with **Go (Golang)**, **Gin Framework
 
 - **Dual-Scoring System**:
   - **Critic Score (0.0 - 5.0)**: Admin-published overall rating, along with sub-ratings for Achar, Size & Filling, and Value.
-  - **Audience Rating (0.0 - 5.0)**: Aggregated rating computed automatically from user comments and marks.
+  - **Audience Rating (0.0 - 5.0)**: Average of each person's newest rating.
 - **Authentication & Role-Based Access Control**:
-  - **JWT Middleware**: Secure token-based authorization.
-  - **Google OAuth Integration**: Verify Google ID Tokens (`/api/v1/auth/google`).
-  - **Role Management**: `admin` (can create/update Momo spots and official reviews) vs `user` (can post comments and rating marks).
+  - **Google sign-in only**: ID tokens are checked against Google's published keys.
+  - **Cookie session**: a signed, HttpOnly cookie that page scripts cannot read.
+  - **Role Management**: `admin` (adds spots and logs critic visits) vs `user` (rates and comments).
 - **Interactive OpenStreetMap Integration**: Serves coordinates and geocoded data for location search and Leaflet mapping.
-- **PostgreSQL / SQLite Database**: GORM ORM support with automatic migrations.
+- **PostgreSQL**: numbered migrations, applied at startup.
+- **Push notifications**: optional, through Firebase. See [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md).
 
 ---
 
@@ -25,12 +26,14 @@ momodex-api/
 ├── cmd/
 │   ├── server/       # Main API entrypoint
 │   ├── migrate/      # Database migration runner
-│   └── seeder/       # Database reset & seed script
+│   └── seeder/       # Deletes all spots, reviews and ratings
 ├── internal/
 │   ├── app/          # Gin Router & CORS configuration
-│   ├── auth/         # JWT generation, Middleware, and Google OAuth handlers
-│   ├── core/         # Domain models (MomoSpot, Comment, User) & slug utilities
-│   ├── pkg/db/       # Database connection & GORM setup
+│   ├── auth/         # Google sign-in, session cookie and middleware
+│   ├── core/         # Models, slugs and score updates
+│   ├── notify/       # Push notifications
+│   ├── places/       # Place search
+│   ├── pkg/db/       # Database connection & migrations
 │   └── routes/       # API endpoints & route handlers
 ├── Makefile          # Build, run, and migration shortcuts
 └── .air.toml         # Air live-reloading configuration
@@ -41,8 +44,8 @@ momodex-api/
 ## 🚀 Quick Start & Installation
 
 ### Prerequisites
-- **Go 1.22+** installed
-- **PostgreSQL** (optional, defaults to SQLite for local development)
+- **Go 1.25+** installed
+- **PostgreSQL**, with an empty database for `DATABASE_URL`
 
 ### 1. Clone & Setup Environment
 
@@ -51,17 +54,7 @@ cd momodex-api
 cp .env.example .env
 ```
 
-Environment Variables (`.env`):
-```env
-PORT=8080
-DB_HOST=localhost
-DB_PORT=5432
-DB_USER=postgres
-DB_PASSWORD=postgres
-DB_NAME=momodex
-JWT_SECRET=your-super-secret-jwt-key
-ADMIN_EMAIL=admin@momodex.np
-```
+Fill in `JWT_SECRET`, `GOOGLE_CLIENT_ID` and `ADMIN_EMAIL`; `.env.example` explains each one. The server does not start without `JWT_SECRET`.
 
 ### 2. Run Database Migrations & Start Server
 
@@ -85,8 +78,9 @@ The API will start listening on `http://localhost:8080`.
 
 | Method | Endpoint | Access | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/auth/google` | Public | Authenticate with Google OAuth credential |
-| `POST` | `/api/v1/auth/demo-login` | Public | Quick instant sign-in (`admin` or `user` role) |
+| `GET` | `/api/v1/auth/config` | Public | Google client ID for the sign-in button |
+| `POST` | `/api/v1/auth/google` | Public | Sign in with a Google ID token; sets the session cookie |
+| `POST` | `/api/v1/auth/logout` | Public | End the session |
 | `GET` | `/api/v1/auth/me` | User / Admin | Get current authenticated user profile |
 
 ### 🥟 Momo Spots (`/api/v1/spots`)
@@ -94,14 +88,18 @@ The API will start listening on `http://localhost:8080`.
 | Method | Endpoint | Access | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/spots` | Public | List all spots (Supports `search`, `city`, `specialty`, `sort` filters) |
-| `GET` | `/api/v1/spots/:id` | Public | Get single spot details with review history & audience comments |
+| `GET` | `/api/v1/spots/:id` | Public | Get single spot details with the critic's visits |
 | `POST` | `/api/v1/spots` | **Admin Only** | Create a new Momo spot with official critic scores (0.0 - 5.0) |
 
-### 💬 Audience Comments & Ratings (`/api/v1/comments`)
+### 💬 Reviews & Ratings
 
 | Method | Endpoint | Access | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/comments` | **Authenticated User** | Post a comment & rate a spot from 0.0 to 5.0 marks |
+| `POST` | `/api/v1/spots/:id/reviews` | **Admin Only** | Log a critic visit |
+| `GET` | `/api/v1/spots/:id/ratings` | Public | Ratings, newest first |
+| `POST` | `/api/v1/spots/:id/ratings` | **Authenticated User** | Rate a spot from 0.0 to 5.0 with a comment, once a day |
+
+Place search, notifications and details: [AGENTS.md](AGENTS.md).
 
 ### 🏆 Leaderboard (`/api/v1/leaderboard`)
 

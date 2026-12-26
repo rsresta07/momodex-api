@@ -46,4 +46,4 @@ dev:
 
 .PHONY: clean
 clean:
-	$(RM) $(BINARY) momodex.db
+	$(RM) $(BINARY)

@@ -1,177 +1,233 @@
 package auth
 
 import (
+	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
+	"math/big"
 	"net/http"
 	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"momodex-api/internal/core"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-type GoogleUserInfo struct {
-	ID            string `json:"id"`
+const googleCertsURL = "https://www.googleapis.com/oauth2/v3/certs"
+
+func googleClientID() string { return strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")) }
+
+// googleClaims is the part of a Google ID token we use.
+type googleClaims struct {
 	Email         string `json:"email"`
-	VerifiedEmail bool   `json:"verified_email"`
+	EmailVerified bool   `json:"email_verified"`
 	Name          string `json:"name"`
 	Picture       string `json:"picture"`
+	jwt.RegisteredClaims
 }
 
-func VerifyGoogleToken(credentialToken string) (*GoogleUserInfo, error) {
-	// Call Google OAuth tokeninfo / userinfo endpoint
-	resp, err := http.Get("https://oauth2.googleapis.com/tokeninfo?id_token=" + credentialToken)
+// googleKeys caches Google's signing keys for as long as Google says they are fresh.
+type googleKeys struct {
+	mu      sync.Mutex
+	keys    map[string]*rsa.PublicKey
+	expires time.Time
+	fetched time.Time
+	fetch   func() (map[string]*rsa.PublicKey, time.Duration, error)
+}
+
+var signingKeys = &googleKeys{fetch: fetchGoogleKeys}
+
+// minKeyRefetch stops tokens with made-up key ids from making us hammer Google.
+const minKeyRefetch = time.Minute
+
+func (g *googleKeys) get(kid string) (*rsa.PublicKey, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	k, ok := g.keys[kid]
+	if ok && now.Before(g.expires) {
+		return k, nil
+	}
+	if now.Sub(g.fetched) >= minKeyRefetch || now.After(g.expires) {
+		keys, ttl, err := g.fetch()
+		if err != nil {
+			return nil, fmt.Errorf("could not load Google's keys: %w", err)
+		}
+		g.keys, g.fetched, g.expires = keys, now, now.Add(ttl)
+	}
+	if k, ok := g.keys[kid]; ok {
+		return k, nil
+	}
+	return nil, errors.New("unknown signing key")
+}
+
+var maxAgePattern = regexp.MustCompile(`max-age=(\d+)`)
+
+func fetchGoogleKeys() (map[string]*rsa.PublicKey, time.Duration, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	res, err := client.Get(googleCertsURL)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("status %d", res.StatusCode)
+	}
+	var doc struct {
+		Keys []struct {
+			Kid string `json:"kid"`
+			Kty string `json:"kty"`
+			N   string `json:"n"`
+			E   string `json:"e"`
+		} `json:"keys"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&doc); err != nil {
+		return nil, 0, err
+	}
+	out := map[string]*rsa.PublicKey{}
+	for _, k := range doc.Keys {
+		n, errN := base64.RawURLEncoding.DecodeString(k.N)
+		e, errE := base64.RawURLEncoding.DecodeString(k.E)
+		if k.Kty != "RSA" || errN != nil || errE != nil {
+			continue
+		}
+		out[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
+	}
+	if len(out) == 0 {
+		return nil, 0, errors.New("no usable keys")
+	}
+	ttl := time.Hour
+	if m := maxAgePattern.FindStringSubmatch(res.Header.Get("Cache-Control")); m != nil {
+		if s, err := strconv.Atoi(m[1]); err == nil && s > 0 {
+			ttl = time.Duration(s) * time.Second
+		}
+	}
+	return out, ttl, nil
+}
+
+// verifyGoogleToken checks signature, audience, issuer, expiry and that Google verified the email.
+func verifyGoogleToken(raw, clientID string, keys *googleKeys) (*googleClaims, error) {
+	claims := &googleClaims{}
+	_, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (interface{}, error) {
+		kid, _ := t.Header["kid"].(string)
+		return keys.get(kid)
+	},
+		jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}),
+		jwt.WithAudience(clientID),
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(30*time.Second),
+	)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("invalid google token")
+	if claims.Issuer != "accounts.google.com" && claims.Issuer != "https://accounts.google.com" {
+		return nil, errors.New("wrong issuer")
 	}
-
-	var googleUser struct {
-		Sub           string `json:"sub"`
-		Email         string `json:"email"`
-		EmailVerified string `json:"email_verified"`
-		Name          string `json:"name"`
-		Picture       string `json:"picture"`
+	if claims.Subject == "" || claims.Email == "" || !claims.EmailVerified {
+		return nil, errors.New("this Google account has no verified email")
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&googleUser); err != nil {
-		return nil, err
-	}
-
-	return &GoogleUserInfo{
-		ID:      googleUser.Sub,
-		Email:   googleUser.Email,
-		Name:    googleUser.Name,
-		Picture: googleUser.Picture,
-	}, nil
+	return claims, nil
 }
 
+var errEmailLinked = errors.New("this email already belongs to an account linked to a different Google login")
+
+// roleFor makes the ADMIN_EMAIL account the admin and everyone else a user.
+func roleFor(email string) string {
+	admin := strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL")))
+	if admin != "" && email == admin {
+		return "admin"
+	}
+	return "user"
+}
+
+// upsertGoogleUser finds or creates the account and applies the role at every sign-in.
+func upsertGoogleUser(db *gorm.DB, g *googleClaims) (*core.User, error) {
+	email := strings.ToLower(strings.TrimSpace(g.Email))
+	name := strings.TrimSpace(g.Name)
+	if name == "" {
+		name = "Momo Enthusiast"
+	}
+	role := roleFor(email)
+
+	var user core.User
+	// Google's subject id is permanent, an email is not, so only the id identifies an account.
+	err := db.Where("google_id = ?", g.Subject).First(&user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		user = core.User{Username: name, Email: email, Role: role, AvatarURL: g.Picture, GoogleID: g.Subject}
+		res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&user)
+		if res.Error == nil && res.RowsAffected == 0 {
+			return nil, errEmailLinked
+		}
+		return &user, res.Error
+	}
+	if err != nil {
+		return nil, err
+	}
+	user.Username, user.AvatarURL, user.Role = name, g.Picture, role
+	return &user, db.Model(&user).Select("Username", "AvatarURL", "Role").Updates(&user).Error
+}
+
+// RegisterAuthRoutes adds sign-in. Google is the only way in; the first sign-in creates the account.
 func RegisterAuthRoutes(rg *gin.RouterGroup, db *gorm.DB) {
 	authGroup := rg.Group("/auth")
-	{
-		// Google OAuth Login / Register
-		authGroup.POST("/google", func(c *gin.Context) {
-			var req struct {
-				Credential string `json:"credential" binding:"required"`
-			}
 
-			if err := c.ShouldBindJSON(&req); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-				return
-			}
+	// Gives the sign-in button the public client id, so it is configured in one place.
+	authGroup.GET("/config", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"google_client_id": googleClientID()}})
+	})
 
-			gUser, err := VerifyGoogleToken(req.Credential)
-			if err != nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "Google authentication failed: " + err.Error()})
-				return
-			}
+	authGroup.POST("/google", func(c *gin.Context) {
+		clientID := googleClientID()
+		if clientID == "" {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Google sign-in is not set up on this server yet (GOOGLE_CLIENT_ID is missing)."})
+			return
+		}
+		var req struct {
+			Credential string `json:"credential" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Missing Google credential"})
+			return
+		}
+		claims, err := verifyGoogleToken(req.Credential, clientID, signingKeys)
+		if err != nil {
+			log.Printf("google sign-in rejected: %v", err)
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Google sign-in could not be verified. Please try again."})
+			return
+		}
+		user, err := upsertGoogleUser(db, claims)
+		if errors.Is(err, errEmailLinked) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		if err == nil {
+			err = startSession(c, user.ID)
+		}
+		if err != nil {
+			log.Printf("google sign-in failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not sign you in. Please try again."})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": user})
+	})
 
-			var user core.User
-			err = db.Where("email = ? OR google_id = ?", gUser.Email, gUser.ID).First(&user).Error
-			if err != nil {
-				// Create new user
-				adminEmail := os.Getenv("ADMIN_EMAIL")
-				role := "user"
-				if adminEmail != "" && gUser.Email == adminEmail {
-					role = "admin"
-				}
+	authGroup.POST("/logout", func(c *gin.Context) {
+		setSessionCookie(c, "", -1)
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"status": "logged out"}})
+	})
 
-				user = core.User{
-					Username:  gUser.Name,
-					Email:     gUser.Email,
-					Role:      role,
-					AvatarURL: gUser.Picture,
-					GoogleID:  gUser.ID,
-				}
-
-				if err := db.Create(&user).Error; err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create user"})
-					return
-				}
-			} else {
-				// Update avatar/googleID if needed
-				db.Model(&user).Updates(map[string]interface{}{
-					"avatar_url": gUser.Picture,
-					"google_id":  gUser.ID,
-				})
-			}
-
-			token, err := GenerateToken(&user)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate token"})
-				return
-			}
-
-			c.JSON(http.StatusOK, gin.H{
-				"token": token,
-				"user":  user,
-			})
-		})
-
-		// Simple Demo Auth / Dev Quick Login (allows selecting Admin or User role)
-		authGroup.POST("/demo-login", func(c *gin.Context) {
-			var req struct {
-				Email string `json:"email" binding:"required"`
-				Name  string `json:"name" binding:"required"`
-				Role  string `json:"role"` // 'admin' or 'user'
-			}
-
-			if err := c.ShouldBindJSON(&req); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-				return
-			}
-
-			role := "user"
-			if req.Role == "admin" {
-				role = "admin"
-			}
-
-			var user core.User
-			err := db.Where("email = ?", req.Email).First(&user).Error
-			if err != nil {
-				user = core.User{
-					Username:  req.Name,
-					Email:     req.Email,
-					Role:      role,
-					AvatarURL: "https://api.dicebear.com/7.x/bottts/svg?seed=" + req.Name,
-				}
-				if err := db.Create(&user).Error; err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create user"})
-					return
-				}
-			} else {
-				if req.Role != "" {
-					db.Model(&user).Update("role", role)
-					user.Role = role
-				}
-			}
-
-			token, err := GenerateToken(&user)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate token"})
-				return
-			}
-
-			c.JSON(http.StatusOK, gin.H{
-				"token": token,
-				"user":  user,
-			})
-		})
-
-		// Get current user profile
-		authGroup.GET("/me", AuthMiddleware(), func(c *gin.Context) {
-			user, err := GetCurrentUser(c, db)
-			if err != nil {
-				c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
-				return
-			}
-			c.JSON(http.StatusOK, gin.H{"data": user})
-		})
-	}
+	authGroup.GET("/me", AuthMiddleware(db), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"data": CurrentUser(c)})
+	})
 }

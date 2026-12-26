@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"momodex-api/internal/core"
@@ -14,98 +13,107 @@ import (
 	"gorm.io/gorm"
 )
 
-var jwtSecret = []byte(getJWTSecret())
+const (
+	sessionLength = 30 * 24 * time.Hour
+	// Browsers share cookies between ports of one host, so the name must differ from other local apps.
+	sessionCookie = "momodex_session"
+	userKey       = "current_user"
+)
 
-func getJWTSecret() string {
-	secret := os.Getenv("JWT_SECRET")
-	if secret == "" {
-		return "momodex-super-secret-jwt-key-2026"
+// jwtSecret is read when needed, after main has loaded .env. The server refuses to start without it.
+func jwtSecret() []byte {
+	return []byte(os.Getenv("JWT_SECRET"))
+}
+
+func setSessionCookie(c *gin.Context, value string, maxAge int) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		// Hosts such as Render end TLS at their proxy and say so in this header.
+		Secure: c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https",
+	})
+}
+
+// startSession signs our own token for the user and sets it as an HttpOnly cookie.
+func startSession(c *gin.Context, userID string) error {
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": userID,
+		"exp":     time.Now().Add(sessionLength).Unix(),
+	})
+	signed, err := token.SignedString(jwtSecret())
+	if err != nil {
+		return err
 	}
-	return secret
+	setSessionCookie(c, signed, int(sessionLength.Seconds()))
+	return nil
 }
 
-type Claims struct {
-	UserID   string `json:"user_id"`
-	Email    string `json:"email"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	jwt.RegisteredClaims
-}
-
-func GenerateToken(user *core.User) (string, error) {
-	expirationTime := time.Now().Add(7 * 24 * time.Hour)
-	claims := &Claims{
-		UserID:   user.ID,
-		Email:    user.Email,
-		Username: user.Username,
-		Role:     user.Role,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(expirationTime),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
+func sessionUserID(raw string) (string, error) {
+	secret := jwtSecret()
+	if len(secret) == 0 {
+		return "", errors.New("JWT_SECRET is not set")
 	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString(jwtSecret)
+	claims := jwt.MapClaims{}
+	_, err := jwt.ParseWithClaims(raw, claims, func(*jwt.Token) (interface{}, error) { return secret, nil },
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil {
+		return "", err
+	}
+	id, _ := claims["user_id"].(string)
+	if id == "" {
+		return "", errors.New("session without a user")
+	}
+	return id, nil
 }
 
-func AuthMiddleware() gin.HandlerFunc {
+// AuthMiddleware requires a valid session and loads its user, so name and role are always current.
+func AuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		authHeader := c.GetHeader("Authorization")
-		if authHeader == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authorization header required"})
-			c.Abort()
+		raw, err := c.Cookie(sessionCookie)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Please sign in first"})
 			return
 		}
-
-		parts := strings.SplitN(authHeader, " ", 2)
-		if !(len(parts) == 2 && parts[0] == "Bearer") {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authorization header format must be Bearer {token}"})
-			c.Abort()
+		userID, err := sessionUserID(raw)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Your session has ended. Please sign in again."})
 			return
 		}
-
-		claims := &Claims{}
-		token, err := jwt.ParseWithClaims(parts[1], claims, func(token *jwt.Token) (interface{}, error) {
-			return jwtSecret, nil
-		})
-
-		if err != nil || !token.Valid {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired token"})
-			c.Abort()
+		var user core.User
+		err = db.Where("id = ?", userID).First(&user).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Account not found. Please sign in again."})
 			return
 		}
-
-		c.Set("user_id", claims.UserID)
-		c.Set("email", claims.Email)
-		c.Set("username", claims.Username)
-		c.Set("role", claims.Role)
-
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Could not load your account"})
+			return
+		}
+		c.Set(userKey, &user)
 		c.Next()
 	}
 }
 
+// AdminRequired must come after AuthMiddleware.
 func AdminRequired() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		role, exists := c.Get("role")
-		if !exists || role != "admin" {
-			c.JSON(http.StatusForbidden, gin.H{"error": "Admin access required"})
-			c.Abort()
+		if user := CurrentUser(c); user == nil || user.Role != "admin" {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "Admin access required"})
 			return
 		}
 		c.Next()
 	}
 }
 
-func GetCurrentUser(c *gin.Context, db *gorm.DB) (*core.User, error) {
-	userID, exists := c.Get("user_id")
-	if !exists {
-		return nil, errors.New("user not authenticated")
-	}
-
-	var user core.User
-	if err := db.Where("id = ?", userID).First(&user).Error; err != nil {
-		return nil, err
-	}
-	return &user, nil
+// CurrentUser is the signed-in user, or nil on a route without AuthMiddleware.
+func CurrentUser(c *gin.Context) *core.User {
+	v, _ := c.Get(userKey)
+	user, _ := v.(*core.User)
+	return user
 }

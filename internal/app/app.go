@@ -2,7 +2,11 @@ package app
 
 import (
 	"momodex-api/internal/auth"
+	"momodex-api/internal/notify"
+	"momodex-api/internal/places"
 	"momodex-api/internal/routes"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -10,14 +14,15 @@ import (
 	"gorm.io/gorm"
 )
 
-func SetupRouter(db *gorm.DB) *gin.Engine {
+// SetupRouter mounts every route. push is nil while notifications are off.
+func SetupRouter(db *gorm.DB, push *notify.Service) *gin.Engine {
 	r := gin.Default()
 
-	// Robust CORS Configuration
+	// The site forwards /api to this server, but the browser still names the site as the origin.
 	corsConfig := cors.Config{
-		AllowAllOrigins:  true,
+		AllowOrigins:     allowedOrigins(),
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Requested-With"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "X-Requested-With"},
 		ExposeHeaders:    []string{"Content-Length", "Content-Type"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
@@ -31,7 +36,23 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 
 	apiV1 := r.Group("/api/v1")
 	auth.RegisterAuthRoutes(apiV1, db)
-	routes.RegisterSpotRoutes(apiV1, db)
+	routes.RegisterSpotRoutes(apiV1, db, push.Wake)
+	notify.RegisterRoutes(apiV1.Group("/notifications", auth.AuthMiddleware(db)), push)
+	apiV1.GET("/places", auth.AuthMiddleware(db), auth.AdminRequired(), places.NewSearcher().Handler)
 
 	return r
+}
+
+// allowedOrigins is ALLOWED_ORIGINS (comma-separated site addresses), or the local site when unset.
+func allowedOrigins() []string {
+	out := []string{}
+	for _, o := range strings.Split(os.Getenv("ALLOWED_ORIGINS"), ",") {
+		if o = strings.TrimSuffix(strings.TrimSpace(o), "/"); o != "" {
+			out = append(out, o)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"http://localhost:3000", "http://127.0.0.1:3000"}
+	}
+	return out
 }

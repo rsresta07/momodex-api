@@ -1,0 +1,5 @@
+.env
+*.db
+/build/
+/tmp/
+build-errors.log

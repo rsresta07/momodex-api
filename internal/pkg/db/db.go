@@ -1,47 +1,64 @@
 package db
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"os"
 
-	"momodex-api/internal/core"
+	"momodex-api/db/migrations"
 
+	"github.com/pressly/goose/v3"
 	"gorm.io/driver/postgres"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
+// InitDB connects to DATABASE_URL and applies new migrations, or stops the program.
 func InitDB() *gorm.DB {
-	dsn := os.Getenv("DATABASE_URL")
-	var database *gorm.DB
-	var err error
-
-	if dsn != "" {
-		database, err = gorm.Open(postgres.Open(dsn), &gorm.Config{
-			Logger: logger.Default.LogMode(logger.Info),
-		})
-	} else {
-		log.Println("⚠️ DATABASE_URL not set, falling back to local SQLite (momodex.db)")
-		database, err = gorm.Open(sqlite.Open("momodex.db"), &gorm.Config{
-			Logger: logger.Default.LogMode(logger.Info),
-		})
+	database, err := Connect(os.Getenv("DATABASE_URL"))
+	if err == nil {
+		err = MigrateUp(database)
 	}
-
 	if err != nil {
-		log.Fatalf("❌ Failed to connect to database: %v", err)
+		log.Fatalf("❌ Database: %v", err)
 	}
-
-	// AutoMigrate domain models
-	err = database.AutoMigrate(
-		&core.MomoSpot{},
-		&core.Comment{},
-		&core.User{},
-	)
-	if err != nil {
-		log.Fatalf("❌ AutoMigration failed: %v", err)
-	}
-
-	log.Println("✅ Database connection & auto-migration successful")
+	log.Println("✅ Database connected and up to date")
 	return database
+}
+
+func Connect(dsn string) (*gorm.DB, error) {
+	if dsn == "" {
+		return nil, errors.New("DATABASE_URL is required (set it in .env or the environment)")
+	}
+	return gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+}
+
+func MigrateUp(database *gorm.DB) error {
+	return migrate(database, "up")
+}
+
+// MigrateDown undoes the newest migration, including the data in the tables it made.
+func MigrateDown(database *gorm.DB) error {
+	return migrate(database, "down")
+}
+
+func migrate(database *gorm.DB, direction string) error {
+	conn, err := database.DB()
+	if err != nil {
+		return err
+	}
+	goose.SetBaseFS(migrations.FS)
+	if err := goose.SetDialect("postgres"); err != nil {
+		return err
+	}
+	if direction == "down" {
+		err = goose.Down(conn, ".")
+	} else {
+		err = goose.Up(conn, ".")
+	}
+	if err != nil {
+		return fmt.Errorf("migrate %s: %w", direction, err)
+	}
+	return nil
 }
